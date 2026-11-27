@@ -1,0 +1,653 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cube Ape</title>
+<style>
+/* Layout: full-bleed WebGL canvas, one compact info card pinned bottom-left over it. */
+:root {
+  --ink: #0f1c20;
+  --panel: rgba(12, 26, 30, 0.82);
+  --text: #eaf3f1;
+  --muted: #a3bbb7;
+  --line: rgba(234, 243, 241, 0.18);
+  --left: #2fd3ff;
+  --right: #ff7b3d;
+  --danger: #ffb4a0;
+  color-scheme: dark;
+}
+html, body { height: 100%; margin: 0; overflow: hidden; }
+body {
+  background: var(--ink);
+  color: var(--text);
+  font: 14px/1.45 ui-rounded, "Trebuchet MS", system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+canvas#gl { display: block; width: 100%; height: 100%; touch-action: none; }
+#card {
+  position: fixed;
+  left: 0; bottom: 0;
+  box-sizing: border-box;
+  width: min(23rem, 100%);
+  padding-block: 16px max(16px, env(safe-area-inset-bottom, 0px));
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+}
+#card .inner {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 14px 16px 16px;
+  backdrop-filter: blur(6px);
+}
+h1 { margin: 0 0 2px; font-size: 1.5rem; letter-spacing: 0.01em; text-wrap: balance; }
+h1 span { color: var(--left); }
+h1 span + span { color: var(--right); }
+.tag { margin: 0 0 10px; color: var(--muted); }
+.how { margin: 0 0 12px; max-width: 65ch; }
+.row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+button {
+  font: inherit; font-weight: 700;
+  padding: 9px 14px; border-radius: 10px; cursor: pointer;
+  border: 1px solid var(--line); background: transparent; color: var(--text);
+}
+button.primary { background: var(--left); border-color: var(--left); color: #06242d; }
+button:disabled { opacity: 0.45; cursor: not-allowed; }
+button:focus-visible { outline: 3px solid var(--right); outline-offset: 2px; }
+dl.keys { display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; margin: 0 0 10px; color: var(--muted); }
+dl.keys dt { color: var(--text); font-weight: 700; font-variant-numeric: tabular-nums; }
+dl.keys dd { margin: 0; }
+#status { margin: 0; color: var(--muted); min-height: 1.4em; }
+#status.err { color: var(--danger); }
+#hud {
+  position: fixed; right: 0; top: 0;
+  padding-block: 12px;
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+  padding-left: 16px;
+  font: 600 13px/1.4 ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+  color: #0e2a33;
+  text-align: right;
+  pointer-events: none;
+}
+#hud b { display: inline-block; min-width: 1.2em; }
+#hud .l.on { color: #006a8c; }
+#hud .r.on { color: #a8330a; }
+body.xr #card, body.xr #hud { display: none; }
+@media (max-width: 480px) { dl.keys { display: none; } }
+</style>
+
+<canvas id="gl"></canvas>
+
+<div id="hud" aria-live="off">
+  speed <b id="hSpeed">0.0</b> m/s<br>
+  height <b id="hHeight">0.0</b> m<br>
+  hands <b class="l" id="hL">L</b> <b class="r" id="hR">R</b>
+</div>
+
+<div id="card">
+  <div class="inner">
+    <h1>Cube <span>A</span><span>pe</span></h1>
+    <p class="tag">Gorilla-style hand locomotion, built from cubes.</p>
+    <p class="how">Reach down and push the ground behind you. Your hands stick to whatever they touch, so pulling against a surface moves your body. Let go at speed and you keep the momentum.</p>
+    <div class="row">
+      <button id="btnVR" class="primary" disabled>Enter VR</button>
+      <button id="btnReset">Respawn</button>
+    </div>
+    <dl class="keys">
+      <dt>W</dt><dd>run (simulated arm swing)</dd>
+      <dt>A / D</dt><dd>turn</dd>
+      <dt>Space</dt><dd>leap</dd>
+    </dl>
+    <p id="status">Checking for a headset…</p>
+  </div>
+</div>
+
+<script>
+(() => {
+'use strict';
+
+/* ================= BEGIN CORE (pure logic, no DOM) ================= */
+const G = 9.8;
+const HAND_R = 0.06;       // hand collision sphere
+const SKIN = 0.006;        // contact tolerance
+const HEAD_R = 0.16;
+const BODY_R = 0.18;
+const BODY_DROP = 0.75;    // body sphere centre sits this far below the head
+const JUMP_MULT = 1.15;    // release speed multiplier
+const MAX_SPEED = 9;       // release speed cap (m/s)
+const HIST_N = 7;          // frames of rig motion used for release velocity
+const HEAD_Y = 1.1;        // simulated head height (desktop demo)
+
+const COLORS = {
+  ground: [0.27, 0.42, 0.26], wall: [0.46, 0.51, 0.53], stone: [0.62, 0.60, 0.55],
+  clay: [0.78, 0.47, 0.34], sand: [0.88, 0.76, 0.55], bark: [0.42, 0.32, 0.24], teal: [0.26, 0.56, 0.56]
+};
+
+function rng(seed) {
+  let a = seed | 0;
+  return () => {
+    a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function buildArena() {
+  const boxes = [];
+  const add = (cx, cz, w, d, y0, h, col) =>
+    boxes.push({ x0: cx - w / 2, x1: cx + w / 2, z0: cz - d / 2, z1: cz + d / 2, y0, y1: y0 + h, col, ground: col === 'ground' });
+  add(0, 0, 120, 120, -5, 5, 'ground');
+  add(0, -35, 72, 1, 0, 14, 'wall'); add(0, 35, 72, 1, 0, 14, 'wall');
+  add(-35, 0, 1, 72, 0, 14, 'wall'); add(35, 0, 1, 72, 0, 14, 'wall');
+  // rising stepping stones, ending in a summit block
+  for (let i = 0; i < 8; i++) {
+    const a = -0.6 + i * 0.42;
+    add(Math.cos(a) * 11, Math.sin(a) * 11, 2.2, 2.2, 0, 0.7 + i * 0.55, i % 2 ? 'clay' : 'stone');
+  }
+  add(Math.cos(2.76) * 11, Math.sin(2.76) * 11, 4, 4, 0, 5.1, 'sand');
+  // climbing wall with a starter ledge
+  add(-14, -14, 9, 1, 0, 8, 'bark'); add(-14, -12.4, 2.2, 2, 0, 1.2, 'stone');
+  // pillar grid
+  for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) add(12 + i * 4.5, 12 + j * 4.5, 1, 1, 0, 3.5 + ((i + j) % 3), 'teal');
+  // hurdles
+  for (let k = 0; k < 4; k++) add(4, -8 - k * 5, 7, 0.8, 0, 0.5 + k * 0.25, 'sand');
+  // scattered cubes
+  const r = rng(7), keys = ['stone', 'clay', 'bark', 'teal', 'sand'];
+  const placed = boxes.slice(5);
+  for (let k = 0; k < 26; k++) {
+    for (let tries = 0; tries < 14; tries++) {
+      const ang = r() * Math.PI * 2, rad = 7 + r() * 21;
+      const w = 0.8 + r() * 1.6, d = 0.8 + r() * 1.6, h = 0.4 + r() * 1.8;
+      const cx = Math.cos(ang) * rad, cz = Math.sin(ang) * rad;
+      const clash = placed.some(b => cx + w / 2 + 0.6 > b.x0 && cx - w / 2 - 0.6 < b.x1 && cz + d / 2 + 0.6 > b.z0 && cz - d / 2 - 0.6 < b.z1);
+      if (clash) continue;
+      add(cx, cz, w, d, 0, h, keys[k % keys.length]);
+      placed.push(boxes[boxes.length - 1]);
+      break;
+    }
+  }
+  return boxes;
+}
+
+// Sphere vs box. Returns penetration depth (0 if none), normal in o.
+function boxContact(w, r, b, margin, o) {
+  const cx = w[0] < b.x0 ? b.x0 : w[0] > b.x1 ? b.x1 : w[0];
+  const cy = w[1] < b.y0 ? b.y0 : w[1] > b.y1 ? b.y1 : w[1];
+  const cz = w[2] < b.z0 ? b.z0 : w[2] > b.z1 ? b.z1 : w[2];
+  const dx = w[0] - cx, dy = w[1] - cy, dz = w[2] - cz;
+  const d2 = dx * dx + dy * dy + dz * dz;
+  if (d2 > 1e-12) {
+    const d = Math.sqrt(d2), depth = r + margin - d;
+    if (depth <= 0) return 0;
+    o.nx = dx / d; o.ny = dy / d; o.nz = dz / d;
+    return depth;
+  }
+  let m = w[0] - b.x0, ax = -1, ay = 0, az = 0, t = b.x1 - w[0];
+  if (t < m) { m = t; ax = 1; ay = 0; az = 0; }
+  t = w[1] - b.y0; if (t < m) { m = t; ax = 0; ay = -1; az = 0; }
+  t = b.y1 - w[1]; if (t < m) { m = t; ax = 0; ay = 1; az = 0; }
+  t = w[2] - b.z0; if (t < m) { m = t; ax = 0; ay = 0; az = -1; }
+  t = b.z1 - w[2]; if (t < m) { m = t; ax = 0; ay = 0; az = 1; }
+  o.nx = ax; o.ny = ay; o.nz = az;
+  return m + r + margin;
+}
+
+class Loco {
+  constructor(boxes, spawn) {
+    this.boxes = boxes;
+    this.c = { depth: 0, nx: 0, ny: 1, nz: 0 };
+    this.tmp = { nx: 0, ny: 0, nz: 0 };
+    this.reset(spawn || [0, 1.2, 0]);
+  }
+  reset(spawn) {
+    this.P = spawn.slice(); this.V = [0, 0, 0];
+    this.lastL = [null, null]; this.touch = [false, false];
+    this.hist = []; this.events = []; this.grounded = false;
+  }
+  // deepest contact of sphere (world centre w, radius r) -> this.c
+  query(w, r, margin) {
+    const c = this.c, tmp = this.tmp, pad = r + margin;
+    let best = 0;
+    for (const b of this.boxes) {
+      if (w[0] < b.x0 - pad || w[0] > b.x1 + pad || w[1] < b.y0 - pad || w[1] > b.y1 + pad || w[2] < b.z0 - pad || w[2] > b.z1 + pad) continue;
+      const d = boxContact(w, r, b, margin, tmp);
+      if (d > best) { best = d; c.nx = tmp.nx; c.ny = tmp.ny; c.nz = tmp.nz; }
+    }
+    c.depth = best;
+    return best > 0;
+  }
+  // headL / handL[i] are positions relative to the tracking origin (rig); handL[i] may be null.
+  step(dt, headL, handL) {
+    dt = Math.max(1e-4, Math.min(dt, 1 / 30));
+    const P = this.P, V = this.V, c = this.c;
+    const sx = P[0], sy = P[1], sz = P[2];
+    const wasAny = this.touch[0] || this.touch[1];
+
+    if (wasAny) { V[0] = V[1] = V[2] = 0; }
+    else { V[1] -= G * dt; P[0] += V[0] * dt; P[1] += V[1] * dt; P[2] += V[2] * dt; }
+
+    // hands that were touching last frame and are not pulling away stay stuck: the rig moves opposite
+    let mx = 0, my = 0, mz = 0, n = 0;
+    for (let h = 0; h < 2; h++) {
+      const L = handL[h];
+      if (!L) { this.lastL[h] = null; continue; }
+      if (!this.lastL[h]) { this.lastL[h] = L.slice(); continue; }
+      if (!this.touch[h]) continue;
+      const w = [P[0] + L[0], P[1] + L[1], P[2] + L[2]];
+      if (!this.query(w, HAND_R, SKIN)) continue;
+      const dx = L[0] - this.lastL[h][0], dy = L[1] - this.lastL[h][1], dz = L[2] - this.lastL[h][2];
+      if (dx * c.nx + dy * c.ny + dz * c.nz > 1e-4) continue; // moving away: let go
+      mx -= dx; my -= dy; mz -= dz; n++;
+    }
+    if (n) { P[0] += mx / n; P[1] += my / n; P[2] += mz / n; }
+
+    // push hands, head and body out of geometry
+    for (let it = 0; it < 4; it++) {
+      let moved = false;
+      for (let h = 0; h < 2; h++) {
+        const L = handL[h]; if (!L) continue;
+        const w = [P[0] + L[0], P[1] + L[1], P[2] + L[2]];
+        if (this.query(w, HAND_R, SKIN)) {
+          const pen = c.depth - SKIN;
+          if (pen > 1e-5) { P[0] += c.nx * pen; P[1] += c.ny * pen; P[2] += c.nz * pen; moved = true; }
+        }
+      }
+      for (let k = 0; k < 2; k++) {
+        const w = [P[0] + headL[0], P[1] + headL[1] - (k ? BODY_DROP : 0), P[2] + headL[2]];
+        if (this.query(w, k ? BODY_R : HEAD_R, 0) && c.depth > 1e-5) {
+          P[0] += c.nx * c.depth; P[1] += c.ny * c.depth; P[2] += c.nz * c.depth; moved = true;
+          const vn = V[0] * c.nx + V[1] * c.ny + V[2] * c.nz;
+          if (vn < 0) { V[0] -= c.nx * vn; V[1] -= c.ny * vn; V[2] -= c.nz * vn; }
+        }
+      }
+      if (!moved) break;
+    }
+
+    const nt = [false, false];
+    for (let h = 0; h < 2; h++) {
+      const L = handL[h]; if (!L) continue;
+      const w = [P[0] + L[0], P[1] + L[1], P[2] + L[2]];
+      nt[h] = this.query(w, HAND_R, SKIN);
+      if (nt[h] && !this.touch[h]) this.events.push(h);
+    }
+    const anyNow = nt[0] || nt[1];
+
+    const inv = 1 / dt;
+    this.hist.push([(P[0] - sx) * inv, (P[1] - sy) * inv, (P[2] - sz) * inv]);
+    if (this.hist.length > HIST_N) this.hist.shift();
+    if (wasAny && !anyNow) {           // let go: keep the momentum of the push
+      let ax = 0, ay = 0, az = 0;
+      for (const v of this.hist) { ax += v[0]; ay += v[1]; az += v[2]; }
+      const k = JUMP_MULT / this.hist.length;
+      V[0] = ax * k; V[1] = ay * k; V[2] = az * k;
+      const sp = Math.hypot(V[0], V[1], V[2]);
+      if (sp > MAX_SPEED) { const s = MAX_SPEED / sp; V[0] *= s; V[1] *= s; V[2] *= s; }
+    }
+    this.touch = nt;
+    for (let h = 0; h < 2; h++) this.lastL[h] = handL[h] ? handL[h].slice() : null;
+  }
+}
+
+// Scripted arm swing used by the desktop demo (local axes: x right, y up, s forward)
+class Sim {
+  constructor() {
+    this.yaw = 0; this.phase = 0; this.leapT = -1; this.cool = 0;
+    this.h = [[-0.22, 0.28, 0.1], [0.22, 0.28, 0.1]];
+  }
+  update(dt, run, turn, leap) {
+    this.yaw += turn * 1.8 * dt;
+    this.cool = Math.max(0, this.cool - dt);
+    if (leap && this.leapT < 0 && this.cool <= 0) this.leapT = 0;
+    const tgt = [[-0.22, 0.28, 0.1], [0.22, 0.28, 0.1]];
+    let rate = 25;
+    if (this.leapT >= 0) {
+      this.leapT += dt; const t = this.leapT; let s, y;
+      if (t < 0.22) { const k = t / 0.22; s = 0.30 * k; y = 0.12 + 0.48 * k; }
+      else if (t < 0.48) { const k = (t - 0.22) / 0.26; s = 0.30 - 0.65 * k; y = 0.60 - 0.95 * k; }
+      else if (t < 0.61) { const k = (t - 0.48) / 0.13; s = -0.35; y = -0.35 + 0.55 * k; }
+      else { this.leapT = -1; this.cool = 0.5; s = 0.1; y = 0.28; }
+      tgt[0][1] = tgt[1][1] = y; tgt[0][2] = tgt[1][2] = s; rate = 40;
+    } else if (run) {
+      this.phase = (this.phase + dt * 1.7) % 1;
+      const stroke = 0.9;
+      for (let i = 0; i < 2; i++) {
+        const u = (this.phase + i * 0.5) % 1;
+        if (u < 0.5) { tgt[i][2] = stroke / 2 - stroke * (u / 0.5); tgt[i][1] = 0; }
+        else { const k = (u - 0.5) / 0.5; tgt[i][2] = -stroke / 2 + stroke * k; tgt[i][1] = 0.42 * Math.sin(Math.PI * k); }
+      }
+    }
+    const a = 1 - Math.exp(-rate * dt);
+    for (let i = 0; i < 2; i++) for (let j = 0; j < 3; j++) this.h[i][j] += (tgt[i][j] - this.h[i][j]) * a;
+  }
+  // hand positions in rig-local world axes
+  hands() {
+    const sn = Math.sin(this.yaw), cs = Math.cos(this.yaw);
+    return this.h.map(p => [p[0] * cs + p[2] * -sn, p[1], -p[0] * sn + p[2] * -cs]);
+  }
+}
+/* ================= END CORE ================= */
+
+// ---------- matrices (column-major) ----------
+const mat = {
+  mul(a, b) {
+    const o = new Float32Array(16);
+    for (let j = 0; j < 4; j++) for (let i = 0; i < 4; i++) {
+      let s = 0; for (let k = 0; k < 4; k++) s += a[i + k * 4] * b[k + j * 4];
+      o[i + j * 4] = s;
+    }
+    return o;
+  },
+  trs(p, q, s) {
+    const x = q[0], y = q[1], z = q[2], w = q[3];
+    const x2 = x + x, y2 = y + y, z2 = z + z;
+    const xx = x * x2, xy = x * y2, xz = x * z2, yy = y * y2, yz = y * z2, zz = z * z2, wx = w * x2, wy = w * y2, wz = w * z2;
+    return new Float32Array([
+      (1 - (yy + zz)) * s[0], (xy + wz) * s[0], (xz - wy) * s[0], 0,
+      (xy - wz) * s[1], (1 - (xx + zz)) * s[1], (yz + wx) * s[1], 0,
+      (xz + wy) * s[2], (yz - wx) * s[2], (1 - (xx + yy)) * s[2], 0,
+      p[0], p[1], p[2], 1]);
+  },
+  persp(fovy, aspect, near, far) {
+    const f = 1 / Math.tan(fovy / 2), o = new Float32Array(16);
+    o[0] = f / aspect; o[5] = f; o[10] = (far + near) / (near - far); o[11] = -1; o[14] = 2 * far * near / (near - far);
+    return o;
+  },
+  lookAt(e, t) {
+    let zx = e[0] - t[0], zy = e[1] - t[1], zz = e[2] - t[2];
+    let l = Math.hypot(zx, zy, zz); zx /= l; zy /= l; zz /= l;
+    let xx = zz, xy = 0, xz = -zx;               // up (0,1,0) x z
+    l = Math.hypot(xx, xz) || 1; xx /= l; xz /= l;
+    const yx = zy * xz - zz * xy, yy = zz * xx - zx * xz, yz = zx * xy - zy * xx;
+    return new Float32Array([
+      xx, yx, zx, 0, xy, yy, zy, 0, xz, yz, zz, 0,
+      -(xx * e[0] + xy * e[1] + xz * e[2]), -(yx * e[0] + yy * e[1] + yz * e[2]), -(zx * e[0] + zy * e[1] + zz * e[2]), 1]);
+  }
+};
+const yawQ = a => [0, Math.sin(a / 2), 0, Math.cos(a / 2)];
+
+// ---------- DOM ----------
+const $ = id => document.getElementById(id);
+const canvas = $('gl'), btnVR = $('btnVR'), btnReset = $('btnReset'), statusEl = $('status');
+const setStatus = (t, err) => { statusEl.textContent = t; statusEl.className = err ? 'err' : ''; };
+
+const gl = canvas.getContext('webgl2', { antialias: true, xrCompatible: true });
+if (!gl) { setStatus('This browser has no WebGL2, so the game cannot draw.', true); return; }
+
+// ---------- shaders ----------
+function program(vs, fs) {
+  const p = gl.createProgram();
+  for (const [type, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+    const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) console.error(gl.getShaderInfoLog(s));
+    gl.attachShader(p, s);
+  }
+  gl.bindAttribLocation(p, 0, 'aPos'); gl.bindAttribLocation(p, 1, 'aNor');
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) console.error(gl.getProgramInfoLog(p));
+  return p;
+}
+const SUN = 'vec3(.45,.85,.3)';
+const progWorld = program(`#version 300 es
+in vec3 aPos; in vec3 aNor;
+uniform mat4 uProj, uView, uModel;
+out vec3 vWorld; out vec3 vNor;
+void main(){ vec4 w = uModel * vec4(aPos,1.); vWorld = w.xyz; vNor = mat3(uModel) * aNor; gl_Position = uProj * uView * w; }`,
+`#version 300 es
+precision highp float;
+uniform vec3 uColor, uEye; uniform float uGrid, uFlash;
+in vec3 vWorld; in vec3 vNor; out vec4 outColor;
+void main(){
+  vec3 n = normalize(vNor);
+  float diff = max(dot(n, normalize(${SUN})), 0.);
+  vec3 col = uColor * (.38 + .38 * (.5 + .5 * n.y) + .5 * diff);
+  if (uGrid > 0.) {
+    vec3 an = abs(n);
+    vec2 p = an.y > .5 ? vWorld.xz : (an.x > .5 ? vWorld.zy : vWorld.xy);
+    vec2 g = abs(fract(p - .5) - .5) / max(fwidth(p), vec2(1e-4));
+    float line = 1. - clamp(min(g.x, g.y), 0., 1.);
+    float fade = 1. - smoothstep(25., 60., length(vWorld - uEye));
+    col = mix(col, col * .6, line * uGrid * fade);
+  }
+  col = mix(col, vec3(1.), uFlash);
+  float d = length(vWorld - uEye);
+  col = mix(col, vec3(.74,.83,.86), 1. - exp(-pow(d * .016, 2.)));
+  outColor = vec4(col, 1.);
+}`);
+const progSky = program(`#version 300 es
+in vec3 aPos; uniform mat4 uProj, uViewRot; out vec3 vDir;
+void main(){ vDir = aPos; gl_Position = uProj * uViewRot * vec4(aPos * 10., 1.); }`,
+`#version 300 es
+precision highp float;
+in vec3 vDir; out vec4 outColor;
+void main(){
+  vec3 d = normalize(vDir);
+  vec3 c = mix(vec3(.74,.83,.86), vec3(.2,.4,.68), pow(clamp(d.y, 0., 1.), .55));
+  float s = max(dot(d, normalize(${SUN})), 0.);
+  c += vec3(1., .95, .8) * (pow(s, 600.) * 1.2 + pow(s, 12.) * .1);
+  outColor = vec4(c, 1.);
+}`);
+const U = {
+  w: Object.fromEntries(['uProj', 'uView', 'uModel', 'uColor', 'uEye', 'uGrid', 'uFlash'].map(n => [n, gl.getUniformLocation(progWorld, n)])),
+  s: Object.fromEntries(['uProj', 'uViewRot'].map(n => [n, gl.getUniformLocation(progSky, n)]))
+};
+
+// ---------- cube geometry ----------
+(function () {
+  const faces = [[[1, 0, 0], [0, 0, -1], [0, 1, 0]], [[-1, 0, 0], [0, 0, 1], [0, 1, 0]], [[0, 1, 0], [1, 0, 0], [0, 0, -1]],
+    [[0, -1, 0], [1, 0, 0], [0, 0, 1]], [[0, 0, 1], [1, 0, 0], [0, 1, 0]], [[0, 0, -1], [-1, 0, 0], [0, 1, 0]]];
+  const data = [], idx = [];
+  faces.forEach(([n, u, v], f) => {
+    for (const [su, sv] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) {
+      for (let k = 0; k < 3; k++) data.push(n[k] * .5 + u[k] * .5 * su + v[k] * .5 * sv);
+      data.push(n[0], n[1], n[2]);
+    }
+    const o = f * 4; idx.push(o, o + 1, o + 2, o, o + 2, o + 3);
+  });
+  const vao = gl.createVertexArray(); gl.bindVertexArray(vao);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer()); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, 0);
+  gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 24, 12);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer()); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(idx), gl.STATIC_DRAW);
+})();
+
+// ---------- world ----------
+const boxes = buildArena();
+for (const b of boxes) {
+  b.model = mat.trs([(b.x0 + b.x1) / 2, (b.y0 + b.y1) / 2, (b.z0 + b.z1) / 2], [0, 0, 0, 1], [b.x1 - b.x0, b.y1 - b.y0, b.z1 - b.z0]);
+}
+const loco = new Loco(boxes, [0, 1.2, 0]);
+const sim = new Sim();
+const HAND_COL = [[0.18, 0.83, 1.0], [1.0, 0.48, 0.22]];
+
+function drawCube(model, col, grid, flash) {
+  gl.uniformMatrix4fv(U.w.uModel, false, model);
+  gl.uniform3f(U.w.uColor, col[0], col[1], col[2]);
+  gl.uniform1f(U.w.uGrid, grid); gl.uniform1f(U.w.uFlash, flash);
+  gl.drawElements(gl.TRIANGLES, 36, gl.UNSIGNED_SHORT, 0);
+}
+
+// scene: proj, view (column-major), eye (world), hands: [{pos,quat}|null]x2, bodyCubes: optional list
+function drawScene(proj, view, eye, hands, extras) {
+  gl.enable(gl.CULL_FACE);
+  gl.disable(gl.DEPTH_TEST);
+  gl.useProgram(progSky);
+  const vr = new Float32Array(view); vr[12] = vr[13] = vr[14] = 0;
+  gl.uniformMatrix4fv(U.s.uProj, false, proj); gl.uniformMatrix4fv(U.s.uViewRot, false, vr);
+  gl.disable(gl.CULL_FACE); gl.drawElements(gl.TRIANGLES, 36, gl.UNSIGNED_SHORT, 0); gl.enable(gl.CULL_FACE);
+  gl.enable(gl.DEPTH_TEST);
+  gl.useProgram(progWorld);
+  gl.uniformMatrix4fv(U.w.uProj, false, proj); gl.uniformMatrix4fv(U.w.uView, false, view);
+  gl.uniform3f(U.w.uEye, eye[0], eye[1], eye[2]);
+  for (const b of boxes) drawCube(b.model, COLORS[b.col], b.ground ? 1 : 0.8, 0);
+  if (extras) for (const e of extras) drawCube(e.model, e.col, 0, 0);
+  for (let h = 0; h < 2; h++) {
+    const H = hands[h]; if (!H) continue;
+    drawCube(mat.trs(H.pos, H.quat, [0.1, 0.1, 0.1]), HAND_COL[h], 0, loco.touch[h] ? 0.55 : 0);
+  }
+}
+
+// ---------- feedback ----------
+let actx = null, lastThump = [0, 0];
+function ensureAudio() {
+  try { actx = actx || new (window.AudioContext || window.webkitAudioContext)(); if (actx.state === 'suspended') actx.resume(); } catch (e) { actx = null; }
+}
+function thump(h) {
+  if (!actx) return;
+  const t = actx.currentTime; if (t - lastThump[h] < 0.07) return; lastThump[h] = t;
+  const o = actx.createOscillator(), g = actx.createGain();
+  o.type = 'sine'; o.frequency.setValueAtTime(h ? 150 : 120, t); o.frequency.exponentialRampToValueAtTime(48, t + 0.12);
+  g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.3, t + 0.005); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.15);
+  o.connect(g); g.connect(actx.destination); o.start(t); o.stop(t + 0.16);
+}
+function consumeEvents(sources) {
+  for (const h of loco.events) {
+    thump(h);
+    const gp = sources && sources[h] && sources[h].gamepad;
+    try {
+      const act = gp && gp.hapticActuators && gp.hapticActuators[0];
+      if (act && act.pulse) act.pulse(0.45, 30);
+      else if (gp && gp.vibrationActuator) gp.vibrationActuator.playEffect('dual-rumble', { duration: 30, strongMagnitude: 0.5, weakMagnitude: 0.5 });
+    } catch (e) { /* haptics are optional */ }
+  }
+  loco.events.length = 0;
+}
+
+// ---------- desktop demo / preview ----------
+const keys = Object.create(null);
+let lastKey = -1e9, autoT = 0, autoTurnT = 0, autoTurnDir = 1, slowT = 0, camYaw = 0, lastT = 0, xr = null;
+const hud = { s: $('hSpeed'), h: $('hHeight'), l: $('hL'), r: $('hR'), t: 0 };
+let speedSm = 0;
+const angDiff = (a, b) => Math.atan2(Math.sin(a - b), Math.cos(a - b));
+
+addEventListener('keydown', e => {
+  if (['KeyW', 'KeyA', 'KeyS', 'KeyD', 'Space', 'ArrowUp', 'ArrowLeft', 'ArrowRight'].includes(e.code)) e.preventDefault();
+  keys[e.code] = true; lastKey = performance.now(); ensureAudio();
+});
+addEventListener('keyup', e => { keys[e.code] = false; });
+canvas.addEventListener('pointerdown', ensureAudio);
+
+function resize() {
+  const d = Math.min(devicePixelRatio || 1, 2);
+  const w = Math.max(1, Math.round(canvas.clientWidth * d)), h = Math.max(1, Math.round(canvas.clientHeight * d));
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+}
+
+function desktopFrame(now) {
+  requestAnimationFrame(desktopFrame);
+  if (xr) return;
+  const dt = lastT ? Math.min((now - lastT) / 1000, 1 / 30) : 1 / 60; lastT = now;
+  const manual = now - lastKey < 6000;
+  let run, turn = 0, leap = false;
+  if (manual) {
+    run = !!(keys.KeyW || keys.ArrowUp);
+    turn = (keys.KeyA || keys.ArrowLeft ? 1 : 0) - (keys.KeyD || keys.ArrowRight ? 1 : 0);
+    leap = !!keys.Space;
+  } else {
+    run = true; autoT += dt;
+    const P = loco.P, dist = Math.hypot(P[0], P[2]);
+    if (autoTurnT > 0) { autoTurnT -= dt; turn = autoTurnDir; }
+    else if (dist > 18) turn = Math.max(-1, Math.min(1, angDiff(Math.atan2(P[0], P[2]), sim.yaw) * 2));
+    else turn = 0.35 * Math.sin(autoT * 0.4);
+    if (speedSm < 0.5) { slowT += dt; if (slowT > 1.2) { slowT = 0; autoTurnT = 0.7; autoTurnDir = Math.random() < 0.5 ? 1 : -1; } } else slowT = 0;
+    leap = (autoT % 5) < dt;
+  }
+  sim.update(dt, run, turn, leap);
+  const head = [0, HEAD_Y, 0], hl = sim.hands();
+  const px = loco.P[0], pz = loco.P[2];
+  loco.step(dt, head, hl);
+  consumeEvents(null);
+
+  const P = loco.P;
+  speedSm += (Math.hypot(P[0] - px, P[2] - pz) / dt - speedSm) * Math.min(1, dt * 4);
+  camYaw += angDiff(sim.yaw, camYaw) * Math.min(1, dt * 3);
+
+  resize();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  gl.clearColor(0.74, 0.83, 0.86, 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  const hw = [P[0] + head[0], P[1] + head[1], P[2] + head[2]];
+  const fx = -Math.sin(camYaw), fz = -Math.cos(camYaw);
+  const eye = [hw[0] - fx * 3.4, Math.max(hw[1] + 1.1, 1.0), hw[2] - fz * 3.4];
+  const proj = mat.persp(1.0, canvas.width / canvas.height, 0.05, 200);
+  const view = mat.lookAt(eye, [hw[0], hw[1] - 0.25, hw[2]]);
+  const q = yawQ(sim.yaw);
+  const hands = hl.map(p => ({ pos: [P[0] + p[0], P[1] + p[1], P[2] + p[2]], quat: q }));
+  const extras = [
+    { model: mat.trs(hw, q, [0.27, 0.27, 0.27]), col: [0.92, 0.92, 0.94] },
+    { model: mat.trs([hw[0], hw[1] - 0.45, hw[2]], q, [0.36, 0.5, 0.22]), col: [0.55, 0.6, 0.66] }
+  ];
+  drawScene(proj, view, eye, hands, extras);
+
+  if (now - hud.t > 100) {
+    hud.t = now;
+    hud.s.textContent = speedSm.toFixed(1); hud.h.textContent = hw[1].toFixed(1);
+    hud.l.className = 'l' + (loco.touch[0] ? ' on' : ''); hud.r.className = 'r' + (loco.touch[1] ? ' on' : '');
+  }
+}
+
+// ---------- VR ----------
+async function startVR() {
+  ensureAudio();
+  btnVR.disabled = true;
+  try {
+    const session = await navigator.xr.requestSession('immersive-vr', { requiredFeatures: ['local-floor'] });
+    const base = await session.requestReferenceSpace('local-floor');
+    session.updateRenderState({ baseLayer: new XRWebGLLayer(session, gl, { antialias: true }), depthNear: 0.05, depthFar: 200 });
+    xr = { session, base, last: 0, src: [null, null] };
+    document.body.classList.add('xr');
+    loco.reset([0, 1.2, 0]);
+    session.addEventListener('end', () => { xr = null; lastT = 0; document.body.classList.remove('xr'); btnVR.disabled = false; setStatus('Left VR.'); });
+    session.requestAnimationFrame(onXR);
+  } catch (err) {
+    btnVR.disabled = false;
+    setStatus('Could not start VR here (' + (err && err.name ? err.name : 'error') + '). If this page is inside a preview frame, download it and open the file in your headset browser.', true);
+  }
+}
+
+function onXR(t, frame) {
+  if (!xr) return;
+  const s = xr.session; s.requestAnimationFrame(onXR);
+  const dt = xr.last ? (t - xr.last) / 1000 : 1 / 72; xr.last = t;
+  const head = frame.getViewerPose(xr.base); if (!head) return;
+  const hp = head.transform.position, headL = [hp.x, hp.y, hp.z];
+  const handL = [null, null], handQ = [null, null];
+  for (const src of s.inputSources) {
+    const h = src.handedness === 'left' ? 0 : src.handedness === 'right' ? 1 : -1;
+    if (h < 0 || !src.gripSpace) continue;
+    const gp = frame.getPose(src.gripSpace, xr.base); if (!gp) continue;
+    const p = gp.transform.position, o = gp.transform.orientation;
+    handL[h] = [p.x, p.y, p.z]; handQ[h] = [o.x, o.y, o.z, o.w]; xr.src[h] = src;
+  }
+  loco.step(dt, headL, handL);
+  consumeEvents(xr.src);
+
+  const P = loco.P;
+  const space = xr.base.getOffsetReferenceSpace(new XRRigidTransform({ x: -P[0], y: -P[1], z: -P[2] }));
+  const vp = frame.getViewerPose(space); if (!vp) return;
+  const layer = s.renderState.baseLayer;
+  gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
+  gl.clearColor(0.74, 0.83, 0.86, 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  const hands = [0, 1].map(h => handL[h] ? { pos: [P[0] + handL[h][0], P[1] + handL[h][1], P[2] + handL[h][2]], quat: handQ[h] } : null);
+  for (const view of vp.views) {
+    const v = layer.getViewport(view);
+    gl.viewport(v.x, v.y, v.width, v.height);
+    const e = view.transform.position;
+    drawScene(view.projectionMatrix, view.transform.inverse.matrix, [e.x, e.y, e.z], hands, null);
+  }
+}
+
+// ---------- boot ----------
+btnReset.addEventListener('click', () => { loco.reset([0, 1.2, 0]); sim.yaw = camYaw = 0; });
+btnVR.addEventListener('click', startVR);
+if (navigator.xr && navigator.xr.isSessionSupported) {
+  navigator.xr.isSessionSupported('immersive-vr').then(ok => {
+    btnVR.disabled = !ok;
+    setStatus(ok ? 'Headset detected. Press Enter VR and use the controllers.' : 'No VR headset found. Showing a scripted arm-swing demo.');
+  }).catch(() => setStatus('No VR headset found. Showing a scripted arm-swing demo.'));
+} else {
+  setStatus('This browser has no WebXR. Showing a scripted arm-swing demo.');
+}
+window.__cubeApe = { loco, sim, boxes };
+requestAnimationFrame(desktopFrame);
+})();
+</script>
